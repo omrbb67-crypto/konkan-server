@@ -1,0 +1,10 @@
+{
+  "name": "konkan-251-server",
+  "version": "1.0.0",
+  "description": "KONKAN-251 multiplayer game server (no dependencies)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}
