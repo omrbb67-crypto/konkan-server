@@ -762,8 +762,19 @@ class Game {
     return this.melds.filter((m) => m.teamId === team).reduce((s, m) => s + m.valueHalves, 0);
   }
 
+  /** Team has a "20": a clean 7+ card run. */
+  has20(team) {
+    return this.melds.some((m) => m.teamId === team && m.kind === 'run' && m.bonusPoints >= 20);
+  }
+
+  /** A "10" (run of 6 + one wild) only counts if the team also has a "20". */
+  effectiveBonus(m) {
+    if (m.kind === 'run' && m.bonusPoints === 10 && !this.has20(m.teamId)) return 0;
+    return m.bonusPoints;
+  }
+
   teamBonusHalves(team) {
-    return this.melds.filter((m) => m.teamId === team).reduce((s, m) => s + m.bonusPoints * 2, 0);
+    return this.melds.filter((m) => m.teamId === team).reduce((s, m) => s + this.effectiveBonus(m) * 2, 0);
   }
 
   qualified(team, extraHalves = 0) {
