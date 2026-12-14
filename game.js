@@ -624,7 +624,8 @@ function cleanName(n) {
 }
 
 function profileOf(u) {
-  return { id: u.id, displayName: u.displayName, avatar: u.avatar, stats: { ...emptyStats(), ...u.stats } };
+  return { id: u.id, displayName: u.displayName, avatar: u.avatar, hasPhoto: !!u.photo, photoV: u.photoV || 0,
+    stats: { ...emptyStats(), ...u.stats } };
 }
 
 module.exports = { Store, profileOf };
@@ -1217,6 +1218,17 @@ async function handleApi(req, res, url) {
   }
   if (p === '/api/rules' && method === 'GET') return sendJson(res, 200, ok(R.publicConfig(CONFIG)));
 
+  if (p.startsWith('/api/photo/') && method === 'GET') {
+    const id = decodeURIComponent(p.slice('/api/photo/'.length));
+    const u = store.get(id);
+    if (!u || !u.photo) { res.writeHead(404, { 'cache-control': 'no-store', ...CORS }); res.end(); return; }
+    const buf = Buffer.from(u.photo, 'base64');
+    res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': buf.length,
+      'cache-control': 'public, max-age=300', etag: '"' + (u.photoV || 0) + '"', ...CORS });
+    res.end(buf);
+    return;
+  }
+
   if (p === '/api/auth/guest' && method === 'POST') {
     const body = await readBody(req);
     const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
@@ -1245,6 +1257,19 @@ async function handleApi(req, res, url) {
         const pl = room.players.find((x) => x.id === user.id);
         if (pl && room.status === 'waiting') { pl.name = user.displayName; broadcastRoom(room); }
       }
+      return sendJson(res, 200, ok(profileOf(user)));
+    }
+    if (p === '/api/me/photo' && method === 'POST') {
+      const body = await readBody(req);
+      if (body.data === null || body.data === '') {
+        delete user.photo; user.photoV = Date.now(); store.save();
+        return sendJson(res, 200, ok(profileOf(user)));
+      }
+      const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(body.data || ''));
+      if (!m) return sendJson(res, 400, fail('BAD_PHOTO', 'صيغة الصورة غير صالحة'));
+      const buf = Buffer.from(m[1], 'base64');
+      if (buf.length > 60000 || buf[0] !== 0xff || buf[1] !== 0xd8) return sendJson(res, 400, fail('BAD_PHOTO', 'الصورة كبيرة أو غير صالحة'));
+      user.photo = m[1]; user.photoV = Date.now(); store.save();
       return sendJson(res, 200, ok(profileOf(user)));
     }
     if (p === '/api/me/history' && method === 'GET') {
