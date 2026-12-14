@@ -528,40 +528,161 @@ module.exports = { RealtimeServer, parseSioPacket };
 
 };
 __mods["store"]=function(module,exports){
-/* Tiny JSON-file store for guest accounts and match history. */
+/*
+ * JSON store for players, accounts, wallets and match history.
+ * Persistence: local file (fast) + optional private GitHub repo (survives Render restarts).
+ *   GH_TOKEN  fine-grained token with "Contents: read & write" on the data repo
+ *   GH_REPO   owner/repo   (e.g. omrbb67-crypto/konkan-data)
+ *   GH_PATH   file path in the repo (default db.json)
+ */
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 const emptyStats = () => ({ matchesPlayed: 0, matchesWon: 0, roundsPlayed: 0, pointsScored: 0, bestTeamScore: 0 });
+const START_COINS = 40;
+const WIN_COINS = 10;
+const LOSS_COINS = 2;
+const EMAIL_DOMAIN = 'konkan';
+
+// Shop catalogue (prices must match the app)
+const CATALOG = {
+  'fr-none': ['frame', 0], 'fr-silver': ['frame', 40], 'fr-gold': ['frame', 100], 'fr-emerald': ['frame', 140],
+  'fr-fire': ['frame', 180], 'fr-diamond': ['frame', 260], 'fr-rainbow': ['frame', 360],
+  'tb-classic': ['table', 0], 'tb-royal': ['table', 60], 'tb-red': ['table', 80], 'tb-purple': ['table', 100],
+  'tb-black': ['table', 160], 'tb-sand': ['table', 120],
+  'back-teal': ['back', 0], 'back-midnight': ['back', 30], 'back-emerald': ['back', 30], 'back-crimson': ['back', 30],
+  'back-kk-black': ['back', 90], 'back-kk-gold': ['back', 140], 'back-kk-purple': ['back', 90],
+};
+
+const GH = {
+  token: (process.env.GH_TOKEN || '').trim(),
+  repo: (process.env.GH_REPO || '').trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/$/, ''),
+  path: (process.env.GH_PATH || 'db.json').trim(),
+  api: (process.env.GH_API || 'https://api.github.com').replace(/\/$/, ''),
+};
+GH.enabled = !!(GH.token && GH.repo);
+
+function ghHeaders(accept) {
+  return { authorization: 'Bearer ' + GH.token, accept: accept || 'application/vnd.github+json',
+    'x-github-api-version': '2022-11-28', 'user-agent': 'konkan-server', 'content-type': 'application/json' };
+}
+async function ghGet() {
+  const url = `${GH.api}/repos/${GH.repo}/contents/${encodeURIComponent(GH.path)}`;
+  const r = await fetch(url, { headers: ghHeaders() });
+  if (r.status === 404) return { status: 404 };
+  if (!r.ok) throw new Error('GitHub GET ' + r.status + ' ' + (await r.text()).slice(0, 200));
+  const j = await r.json();
+  let text;
+  if (j.content && j.encoding === 'base64') text = Buffer.from(j.content, 'base64').toString('utf8');
+  else {
+    const raw = await fetch(url, { headers: ghHeaders('application/vnd.github.raw+json') });
+    if (!raw.ok) throw new Error('GitHub RAW ' + raw.status);
+    text = await raw.text();
+  }
+  return { status: 200, sha: j.sha, text };
+}
+async function ghPut(text, sha) {
+  const url = `${GH.api}/repos/${GH.repo}/contents/${encodeURIComponent(GH.path)}`;
+  const body = { message: 'konkan db ' + new Date().toISOString(), content: Buffer.from(text, 'utf8').toString('base64') };
+  if (sha) body.sha = sha;
+  const r = await fetch(url, { method: 'PUT', headers: ghHeaders(), body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  return { status: r.status, sha: j && j.content && j.content.sha };
+}
+
+function hashPassword(pw, salt) {
+  salt = salt || crypto.randomBytes(16).toString('hex');
+  const h = crypto.scryptSync(String(pw), salt, 32).toString('hex');
+  return salt + ':' + h;
+}
+function checkPassword(pw, stored) {
+  if (!stored || !stored.includes(':')) return false;
+  const [salt, h] = stored.split(':');
+  const a = Buffer.from(crypto.scryptSync(String(pw), salt, 32).toString('hex'));
+  const b = Buffer.from(h);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 class Store {
   constructor(file) {
     this.file = file;
-    this.data = { users: {}, history: [] };
+    this.data = { users: {}, history: [], devices: {} };
     try {
-      if (fs.existsSync(file)) this.data = { users: {}, history: [], ...JSON.parse(fs.readFileSync(file, 'utf8')) };
+      if (fs.existsSync(file)) this.data = this.normalize(JSON.parse(fs.readFileSync(file, 'utf8')));
     } catch (e) {
       console.error('[store] could not read data file, starting fresh:', e.message);
     }
+    this.index();
+    this.saveTimer = null;
+    this.remoteOk = !GH.enabled;   // never push to GitHub until we have loaded from it
+    this.sha = null;
+    this.dirty = false;
+    this.pushing = null;
+  }
+
+  normalize(d) {
+    d = d && typeof d === 'object' ? d : {};
+    return { users: d.users || {}, history: Array.isArray(d.history) ? d.history : [], devices: d.devices || {} };
+  }
+
+  index() {
     this.byDevice = new Map();
     this.byToken = new Map();
+    this.byUsername = new Map();
     for (const u of Object.values(this.data.users)) {
-      this.byDevice.set(u.deviceId, u);
+      if (u.deviceId) this.byDevice.set(u.deviceId, u);
       this.byToken.set(u.token, u);
+      if (u.username) this.byUsername.set(u.username, u);
     }
-    this.saveTimer = null;
+  }
+
+  async init() {
+    if (!GH.enabled) { console.log('[store] GitHub persistence OFF (set GH_TOKEN + GH_REPO to keep accounts)'); return; }
+    for (let attempt = 1; attempt <= 6 && !this.remoteOk; attempt++) {
+      try {
+        const r = await ghGet();
+        if (r.status === 404) {
+          console.log(`[store] ${GH.repo}/${GH.path} not found — it will be created`);
+          this.remoteOk = true; this.dirty = true;
+        } else {
+          this.data = this.normalize(JSON.parse(r.text));
+          this.sha = r.sha;
+          this.index();
+          this.remoteOk = true;
+          this.flushLocal();
+          console.log(`[store] loaded ${Object.keys(this.data.users).length} players from GitHub`);
+        }
+      } catch (e) {
+        console.error(`[store] GitHub load failed (try ${attempt}):`, e.message);
+        await new Promise((res) => setTimeout(res, 1500 * attempt));
+      }
+    }
+    if (!this.remoteOk) console.error('[store] could not load from GitHub — NOT saving to GitHub this run (protects your data)');
+    this.prune();
+    setInterval(() => { this.pushRemote().catch(() => {}); }, 20000).unref();
+  }
+
+  // drop throw-away guests (never played, no account) older than 7 days
+  prune() {
+    const cutoff = Date.now() - 7 * 864e5;
+    let n = 0;
+    for (const [id, u] of Object.entries(this.data.users)) {
+      if (!u.username && !(u.stats && u.stats.matchesPlayed) && !u.photo && Date.parse(u.createdAt || 0) < cutoff) {
+        delete this.data.users[id]; n++;
+      }
+    }
+    if (n) { this.index(); this.save(); console.log('[store] pruned', n, 'old guests'); }
   }
 
   save() {
+    this.dirty = true;
     if (this.saveTimer) return;
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = null;
-      this.flush();
-    }, 1000);
+    this.saveTimer = setTimeout(() => { this.saveTimer = null; this.flushLocal(); }, 1000);
   }
+  flush() { this.flushLocal(); }
 
-  flush() {
+  flushLocal() {
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       const tmp = this.file + '.tmp';
@@ -572,24 +693,114 @@ class Store {
     }
   }
 
-  guest(deviceId, displayName) {
-    let u = this.byDevice.get(deviceId);
-    if (!u) {
-      u = {
-        id: 'u_' + crypto.randomBytes(8).toString('hex'),
-        deviceId,
-        token: crypto.randomBytes(24).toString('base64url'),
-        displayName: cleanName(displayName) || 'لاعب ' + (1000 + crypto.randomInt(9000)),
-        avatar: 'default',
-        stats: emptyStats(),
-        createdAt: new Date().toISOString(),
-      };
-      this.data.users[u.id] = u;
-      this.byDevice.set(deviceId, u);
-      this.byToken.set(u.token, u);
-      this.save();
-    }
+  async pushRemote(force) {
+    if (!GH.enabled || !this.remoteOk) return;
+    if (!this.dirty && !force) return;
+    if (this.pushing) return this.pushing;
+    this.pushing = (async () => {
+      this.dirty = false;
+      const text = JSON.stringify(this.data);
+      try {
+        let r = await ghPut(text, this.sha);
+        if (r.status === 409 || r.status === 422) {        // sha out of date: refresh and retry once
+          const cur = await ghGet().catch(() => null);
+          this.sha = cur && cur.sha;
+          r = await ghPut(text, this.sha);
+        }
+        if (r.status === 200 || r.status === 201) this.sha = r.sha;
+        else { this.dirty = true; console.error('[store] GitHub save failed:', r.status); }
+      } catch (e) {
+        this.dirty = true; console.error('[store] GitHub save error:', e.message);
+      } finally { this.pushing = null; }
+    })();
+    return this.pushing;
+  }
+
+  newUser(deviceId, displayName) {
+    const u = {
+      id: 'u_' + crypto.randomBytes(8).toString('hex'),
+      deviceId,
+      token: crypto.randomBytes(24).toString('base64url'),
+      displayName: cleanName(displayName) || 'لاعب ' + (1000 + crypto.randomInt(9000)),
+      avatar: 'default',
+      stats: emptyStats(),
+      coins: START_COINS, owned: [], equipped: {},
+      createdAt: new Date().toISOString(),
+    };
+    this.data.users[u.id] = u;
+    this.byDevice.set(deviceId, u);
+    this.byToken.set(u.token, u);
+    this.data.devices[deviceId] = u.id;
+    this.save();
     return u;
+  }
+
+  guest(deviceId, displayName) {
+    const mapped = this.data.devices[deviceId];
+    if (mapped && mapped !== '__new__' && this.data.users[mapped]) return this.wallet(this.data.users[mapped]);
+    if (mapped !== '__new__') { const u = this.byDevice.get(deviceId); if (u) return this.wallet(u); }
+    return this.newUser(deviceId, displayName);
+  }
+
+  wallet(u) {
+    if (typeof u.coins !== 'number') u.coins = START_COINS;
+    if (!Array.isArray(u.owned)) u.owned = [];
+    if (!u.equipped || typeof u.equipped !== 'object') u.equipped = {};
+    return u;
+  }
+
+  /* ---------------- accounts ---------------- */
+  register(u, username, password) {
+    const name = String(username || '').trim().toLowerCase().replace(/@.*$/, '');
+    if (u.username) return { error: ['HAS_ACCOUNT', 'عندك حساب مسجّل: ' + u.username + '@' + EMAIL_DOMAIN] };
+    if (!/^[a-z0-9_.]{3,20}$/.test(name)) return { error: ['BAD_USERNAME', 'اسم الحساب: 3 إلى 20 حرف إنكليزي أو رقم'] };
+    if (typeof password !== 'string' || password.length < 4 || password.length > 64) return { error: ['BAD_PASSWORD', 'الرمز لازم يكون 4 أحرف أو أكثر'] };
+    if (this.byUsername.has(name)) return { error: ['TAKEN', 'هذا الاسم مأخوذ، اختار غيره'] };
+    u.username = name;
+    u.pass = hashPassword(password);
+    this.byUsername.set(name, u);
+    this.save(); this.pushRemote(true).catch(() => {});
+    return { user: u };
+  }
+
+  login(username, password, deviceId) {
+    const name = String(username || '').trim().toLowerCase().replace(/@.*$/, '');
+    const u = this.byUsername.get(name);
+    if (!u || !checkPassword(password, u.pass)) return { error: ['BAD_LOGIN', 'اسم الحساب أو الرمز غلط'] };
+    if (deviceId) this.data.devices[deviceId] = u.id;
+    this.save();
+    return { user: this.wallet(u) };
+  }
+
+  logout(deviceId) {
+    if (deviceId) this.data.devices[deviceId] = '__new__';
+    this.save();
+  }
+
+  /* ---------------- wallet / shop ---------------- */
+  reward(u, won) { this.wallet(u); const add = won ? WIN_COINS : LOSS_COINS; u.coins += add; return add; }
+
+  buy(u, item) {
+    this.wallet(u);
+    const it = CATALOG[item];
+    if (!it) return { error: ['NO_ITEM', 'الغرض غير موجود'] };
+    if (it[1] === 0 || u.owned.includes(item)) return { ok: true };
+    if (u.coins < it[1]) return { error: ['NO_COINS', 'ما عندك عملات كافية'] };
+    u.coins -= it[1];
+    u.owned.push(item);
+    this.save();
+    return { ok: true };
+  }
+
+  equip(u, item) {
+    this.wallet(u);
+    const it = CATALOG[item];
+    if (!it) return { error: ['NO_ITEM', 'الغرض غير موجود'] };
+    if (it[1] !== 0 && !u.owned.includes(item)) return { error: ['NOT_OWNED', 'لازم تشتريه أول'] };
+    u.equipped[it[0]] = item;
+    if (it[0] === 'frame') { if (item === 'fr-none') delete u.frame; else u.frame = item; }
+    this.save();
+    return { ok: true };
   }
 
   byTokenGet(token) { return token ? this.byToken.get(token) || null : null; }
@@ -604,7 +815,7 @@ class Store {
 
   addHistory(entry) {
     this.data.history.push(entry);
-    if (this.data.history.length > 5000) this.data.history.splice(0, this.data.history.length - 5000);
+    if (this.data.history.length > 1500) this.data.history.splice(0, this.data.history.length - 1500);
     this.save();
   }
 
@@ -625,10 +836,12 @@ function cleanName(n) {
 
 function profileOf(u) {
   return { id: u.id, displayName: u.displayName, avatar: u.avatar, hasPhoto: !!u.photo, photoV: u.photoV || 0, frame: u.frame || null,
+    username: u.username || null, email: u.username ? u.username + '@' + EMAIL_DOMAIN : null,
+    coins: typeof u.coins === 'number' ? u.coins : START_COINS, owned: u.owned || [], equipped: u.equipped || {},
     stats: { ...emptyStats(), ...u.stats } };
 }
 
-module.exports = { Store, profileOf };
+module.exports = { Store, profileOf, GH, CATALOG };
 
 };
 __mods["game"]=function(module,exports){
@@ -1131,7 +1344,7 @@ const crypto = require('crypto');
 const { RealtimeServer } = __req('realtime');
 const { Game, teamOf } = __req('game');
 const R = __req('rules');
-const { Store, profileOf } = __req('store');
+const { Store, profileOf, GH } = __req('store');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -1214,7 +1427,7 @@ async function handleApi(req, res, url) {
   const method = req.method;
 
   if (p === '/api/health') {
-    return sendJson(res, 200, ok({ status: 'ok', time: Date.now(), rooms: rooms.size, online: userSockets.size }));
+    return sendJson(res, 200, ok({ status: 'ok', time: Date.now(), rooms: rooms.size, online: userSockets.size, storage: GH.enabled ? (store.remoteOk ? 'github' : 'github-error') : 'local-only', players: Object.keys(store.data.users).length }));
   }
   if (p === '/api/rules' && method === 'GET') return sendJson(res, 200, ok(R.publicConfig(CONFIG)));
 
@@ -1252,6 +1465,50 @@ async function handleApi(req, res, url) {
   }
 
   const user = authUser(req);
+
+  /* ---------- accounts ---------- */
+  if (p === '/api/auth/login' && method === 'POST') {
+    const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    const now = Date.now(), rl = loginTries.get(ip) || { n: 0, t: now };
+    if (now - rl.t > 5 * 60_000) { rl.n = 0; rl.t = now; }
+    if (++rl.n > 12) { loginTries.set(ip, rl); return sendJson(res, 429, fail('TOO_MANY', 'محاولات كثيرة، انتظر 5 دقائق')); }
+    loginTries.set(ip, rl);
+    const body = await readBody(req);
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim().slice(0, 100) : '';
+    const r = store.login(body.username, body.password, deviceId);
+    if (r.error) return sendJson(res, 401, fail(r.error[0], r.error[1]));
+    return sendJson(res, 200, ok({ token: r.user.token, profile: profileOf(r.user) }));
+  }
+  if (p === '/api/auth/register' && method === 'POST') {
+    if (!user) return sendJson(res, 401, fail('UNAUTHORIZED', 'انتهت صلاحية الجلسة'));
+    const body = await readBody(req);
+    const r = store.register(user, body.username, body.password);
+    if (r.error) return sendJson(res, 400, fail(r.error[0], r.error[1]));
+    return sendJson(res, 200, ok(profileOf(r.user)));
+  }
+  if (p === '/api/auth/logout' && method === 'POST') {
+    const body = await readBody(req);
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim().slice(0, 100) : '';
+    if (user) { leaveRoom(user.id, 'logout'); removeFromQueue(user.id); }
+    store.logout(deviceId);
+    return sendJson(res, 200, ok(null));
+  }
+
+  /* ---------- shop ---------- */
+  if (p === '/api/shop' && method === 'GET') {
+    if (!user) return sendJson(res, 401, fail('UNAUTHORIZED', 'انتهت صلاحية الجلسة'));
+    return sendJson(res, 200, ok(profileOf(store.wallet(user))));
+  }
+  if ((p === '/api/shop/buy' || p === '/api/shop/equip') && method === 'POST') {
+    if (!user) return sendJson(res, 401, fail('UNAUTHORIZED', 'انتهت صلاحية الجلسة'));
+    const body = await readBody(req);
+    const item = String(body.item || '');
+    let r = store.buy(user, item);
+    if (!r.error && (p === '/api/shop/equip' || body.equip)) r = store.equip(user, item);
+    if (r.error) return sendJson(res, 400, fail(r.error[0], r.error[1]));
+    return sendJson(res, 200, ok(profileOf(user)));
+  }
+
   if (p === '/api/me' || p.startsWith('/api/me/')) {
     if (!user) return sendJson(res, 401, fail('UNAUTHORIZED', 'انتهت صلاحية الجلسة'));
     if (p === '/api/me' && method === 'GET') return sendJson(res, 200, ok(profileOf(user)));
@@ -1269,10 +1526,8 @@ async function handleApi(req, res, url) {
     if (p === '/api/me/look' && method === 'POST') {
       const body = await readBody(req);
       const f = body.frame;
-      if (f === null || f === '' || f === undefined) delete user.frame;
-      else if (typeof f === 'string' && /^[a-z0-9-]{1,24}$/.test(f)) user.frame = f;
-      else return sendJson(res, 400, fail('BAD_LOOK', 'قيمة غير صالحة'));
-      store.save();
+      const r = store.equip(user, (f === null || f === '' || f === undefined) ? 'fr-none' : String(f));
+      if (r.error) return sendJson(res, 400, fail(r.error[0], r.error[1]));
       return sendJson(res, 200, ok(profileOf(user)));
     }
     if (p === '/api/me/photo' && method === 'POST') {
@@ -1321,6 +1576,7 @@ const userRoom = new Map();     // userId -> code
 const userSockets = new Map();  // userId -> Set<socket>
 const mmQueue = [];             // userIds waiting for random match
 const waitingDropTimers = new Map();
+const loginTries = new Map();
 
 function emitToUser(userId, event, data) {
   const set = userSockets.get(userId);
@@ -1434,8 +1690,10 @@ function onMatchEnd(room, game, result) {
       u.stats.roundsPlayed += result.rounds;
       u.stats.pointsScored += teamScore;
       u.stats.bestTeamScore = Math.max(u.stats.bestTeamScore || 0, teamScore);
+      if (!p.left) store.reward(u, result.winnerTeam === p.team);
     }
     store.save();
+    store.pushRemote(true).catch(() => {});
   }
   console.log(`[match] ${result.matchId} ended — A ${result.scoreA} / B ${result.scoreB}${result.aborted ? ' (aborted)' : ''}`);
   for (const s of game.seats) if (userRoom.get(s.id) === room.code) emitToUser(s.id, 'match:ended', result);
@@ -1695,16 +1953,21 @@ io.on('connection', (socket) => {
 });
 
 /* ========================================================================= */
-server.listen(PORT, HOST, () => {
+store.init().finally(() => server.listen(PORT, HOST, () => {
   console.log(`KONKAN-251 server listening on http://${HOST}:${PORT}`);
   console.log(`  web build: ${fs.existsSync(PUBLIC_DIR) ? PUBLIC_DIR : '(none)'}`);
   console.log(`  data file: ${DATA_FILE}`);
-});
+  console.log(`  GitHub save: ${GH.enabled ? GH.repo + '/' + GH.path : 'OFF'}`);
+}));
 
+let shuttingDown = false;
 function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log('Saving data and shutting down…');
   store.flush();
-  process.exit(0);
+  setTimeout(() => process.exit(0), 9000).unref();
+  store.pushRemote(true).catch(() => {}).finally(() => process.exit(0));
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
