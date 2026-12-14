@@ -624,7 +624,7 @@ function cleanName(n) {
 }
 
 function profileOf(u) {
-  return { id: u.id, displayName: u.displayName, avatar: u.avatar, hasPhoto: !!u.photo, photoV: u.photoV || 0,
+  return { id: u.id, displayName: u.displayName, avatar: u.avatar, hasPhoto: !!u.photo, photoV: u.photoV || 0, frame: u.frame || null,
     stats: { ...emptyStats(), ...u.stats } };
 }
 
@@ -1218,6 +1218,13 @@ async function handleApi(req, res, url) {
   }
   if (p === '/api/rules' && method === 'GET') return sendJson(res, 200, ok(R.publicConfig(CONFIG)));
 
+  if (p === '/api/looks' && method === 'GET') {
+    const ids = String(url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 12);
+    const out = {};
+    for (const id of ids) { const u = store.get(id); if (u) out[id] = { frame: u.frame || null, photoV: u.photoV || 0, hasPhoto: !!u.photo }; }
+    return sendJson(res, 200, ok(out));
+  }
+
   if (p.startsWith('/api/photo/') && method === 'GET') {
     const id = decodeURIComponent(p.slice('/api/photo/'.length));
     const u = store.get(id);
@@ -1257,6 +1264,15 @@ async function handleApi(req, res, url) {
         const pl = room.players.find((x) => x.id === user.id);
         if (pl && room.status === 'waiting') { pl.name = user.displayName; broadcastRoom(room); }
       }
+      return sendJson(res, 200, ok(profileOf(user)));
+    }
+    if (p === '/api/me/look' && method === 'POST') {
+      const body = await readBody(req);
+      const f = body.frame;
+      if (f === null || f === '' || f === undefined) delete user.frame;
+      else if (typeof f === 'string' && /^[a-z0-9-]{1,24}$/.test(f)) user.frame = f;
+      else return sendJson(res, 400, fail('BAD_LOOK', 'قيمة غير صالحة'));
+      store.save();
       return sendJson(res, 200, ok(profileOf(user)));
     }
     if (p === '/api/me/photo' && method === 'POST') {
