@@ -431,6 +431,7 @@ class ClientSocket {
       return;
     }
     this.user = user;
+    this.isVoice = !!(auth && auth.voice);
     this.connected = true;
     this.ws.send('40' + JSON.stringify({ sid: this.id }));
     this.server.emit('connection', this);
@@ -1443,7 +1444,66 @@ function processQueue() {
 }
 
 /* ------------------------------ connections ------------------------------ */
+/* ------------------------------ voice chat ------------------------------ */
+// A separate socket per player (auth.voice = true) carries mic audio only.
+// Audio chunks are relayed to the other players in the same room.
+const voiceSockets = new Map(); // userId -> Set<socket>
+const MAX_VOICE_CHUNK = 16000;   // base64 chars (~1s of 12kHz mu-law max)
+
+function voicePeersOf(userId) {
+  const room = roomOfUser(userId);
+  if (!room || room.status === 'finished') return null;
+  return { room, others: room.players.filter((p) => p.id !== userId) };
+}
+
+function setupVoiceSocket(socket) {
+  const user = socket.user;
+  if (!voiceSockets.has(user.id)) voiceSockets.set(user.id, new Set());
+  voiceSockets.get(user.id).add(socket);
+  let lastRate = Date.now();
+  let bytesThisSecond = 0;
+
+  socket.on('voice:hello', (_d, ack) => {
+    const peers = voicePeersOf(user.id);
+    if (typeof ack === 'function') {
+      ack({ ok: true, data: { inRoom: !!peers, code: peers ? peers.room.code : null,
+        players: peers ? peers.room.players.map((p) => ({ id: p.id, name: p.name })) : [] } });
+    }
+  });
+
+  socket.on('voice:chunk', (data) => {
+    if (!data || typeof data.d !== 'string' || data.d.length === 0 || data.d.length > MAX_VOICE_CHUNK) return;
+    const now = Date.now();
+    if (now - lastRate > 1000) { lastRate = now; bytesThisSecond = 0; }
+    bytesThisSecond += data.d.length;
+    if (bytesThisSecond > 60000) return; // simple flood guard
+    const peers = voicePeersOf(user.id);
+    if (!peers) return;
+    const msg = { from: user.id, name: user.displayName, sr: Number(data.sr) || 12000, d: data.d };
+    for (const p of peers.others) {
+      const set = voiceSockets.get(p.id);
+      if (set) for (const s of set) s.emit('voice:chunk', msg);
+    }
+  });
+
+  socket.on('voice:state', (data) => {
+    const peers = voicePeersOf(user.id);
+    if (!peers) return;
+    const msg = { from: user.id, name: user.displayName, on: !!(data && data.on) };
+    for (const p of peers.others) {
+      const set = voiceSockets.get(p.id);
+      if (set) for (const s of set) s.emit('voice:state', msg);
+    }
+  });
+
+  socket.on('disconnect', () => {
+    const set = voiceSockets.get(user.id);
+    if (set) { set.delete(socket); if (set.size === 0) voiceSockets.delete(user.id); }
+  });
+}
+
 io.on('connection', (socket) => {
+  if (socket.isVoice) { setupVoiceSocket(socket); return; }
   const user = socket.user;
   if (!userSockets.has(user.id)) userSockets.set(user.id, new Set());
   userSockets.get(user.id).add(socket);
