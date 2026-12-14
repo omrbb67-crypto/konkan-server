@@ -20,7 +20,6 @@ const DEFAULT_CONFIG = Object.freeze({
   minSetLength: 3,
   maxSetLength: 8,
   setRanks: ['3', 'A'],
-  setTwoNaturalRanks: ['A', '3'], // 2 naturals + 1 wild allowed (A+A+J, 3+3+J)
   wildRanks: ['2'],
   naturalTwoInRun: true,
   aceHighRuns: false,
@@ -100,8 +99,7 @@ function validateSet(cards, cfg) {
   const rank = naturals[0].rank;
   if (!naturals.every((c) => c.rank === rank)) return fail('SET_MIXED_RANKS');
   if (!cfg.setRanks.includes(rank)) return fail('SET_RANK_NOT_ALLOWED');
-  const twoPlusWild = (cfg.setTwoNaturalRanks || []).includes(rank) && naturals.length === 2 && wilds.length === 1;
-  if (naturals.length < cfg.minSetLength && !twoPlusWild) return fail('SET_NEEDS_THREE_NATURAL');
+  if (naturals.length < cfg.minSetLength) return fail('SET_NEEDS_THREE_NATURAL');
   return {
     valid: true, kind: 'set',
     wildCardIds: wilds.map((c) => c.id), naturalIds: naturals.map((c) => c.id),
@@ -226,7 +224,7 @@ function shuffle(arr) {
 /** Settings the client reads from view.config and /api/rules. */
 function publicConfig(cfg) {
   const keys = ['targetScore', 'handSize', 'morPerTeam', 'taraqMeldThreshold', 'minRunLength', 'minSetLength',
-    'maxSetLength', 'setRanks', 'setTwoNaturalRanks', 'wildRanks', 'naturalTwoInRun', 'aceHighRuns', 'allowPureJokerMeld',
+    'maxSetLength', 'setRanks', 'wildRanks', 'naturalTwoInRun', 'aceHighRuns', 'allowPureJokerMeld',
     'pureJokerMeldSize', 'allowMorDraw', 'cardValues', 'bonuses', 'turnSeconds', 'decks', 'jokers'];
   const out = {};
   for (const k of keys) out[k] = cfg[k];
